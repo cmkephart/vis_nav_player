@@ -17,6 +17,12 @@ single press does nothing; press it a SECOND time within 3 s to check in anyway.
 Louie's files are imported unchanged (slam_agent_v1, route_agent_v1, tracking_agent_v1, baseline_agent_v1), so
 his SETTINGS / environment variables (GUIDE, MINIMAP, ...) still work. Logs: logs/phase_b_slam.csv, logs/results.txt.
 
+Goal picker: the goal vote can pick a look-alike (large practice maze: it chose frame 22151, the real goal was its
+candidates 3-7 around frame 16000). At the start the bottom strip shows up to 5 candidate places, each beside the goal
+photo it resembles, and logs/goal_candidates.png opens. Tap 1-5 (any time) to choose; arrows start driving. The choice
+is remembered for the next attempt. Louie's N key ("not the goal: next candidate") still works.
+    --no-pick   no picker (Louie's vote decides)       --no-open   don't open the picture
+
 Stuck-key guard: after a step where the agent was busy more than FREEZE_S seconds, keys the viewer still thinks are
 held are forgotten (Windows can drop key releases while a window is frozen). Every key down/up is logged to
 logs/keys_slam.csv.
@@ -24,14 +30,18 @@ logs/keys_slam.csv.
 
 from __future__ import annotations
 
+import os
 import time
 import traceback
 from pathlib import Path
 
 import cli
 import cv2
+import goal_picker as GP
+import route_agent_v1 as R
 import slam_agent_v1 as S
-from final_approach import FinalApproach, intrinsics
+from baseline_agent_v1 import GOAL, MATCH
+from final_approach import FinalApproach, GoalMatcher, Params, intrinsics
 from slam_agent_v1 import SlamAgent
 from vis_nav_sdk import WAIT, Action, SessionInfo, run
 
@@ -66,7 +76,15 @@ def _is(a, target) -> bool:
 class SlamFinalAgent(SlamAgent):
     # NOTE: the SLAM/route agents already use self._tick (heading tracking), so phase B counts with self._b_tick.
     def __init__(self, data_dir: Path, *, handoff_hops: int = 5, probe: bool = False, confirm: bool = True,
-                 measure_every: int = 8, guard_space: bool = True, **kwargs) -> None:
+                 measure_every: int = 8, guard_space: bool = True, pick: bool = True,
+                 open_picture: bool = True, **kwargs) -> None:
+        self.pick = pick
+        self.open_picture = open_picture
+        self._picks: list[GP.Candidate] = []   # NOT self._cands: route_agent_v1 uses that for its N-key list
+        self._pick_targets: list = []
+        self._pick_cache: Path | None = None
+        self._choosing = False
+        self._digit_down = False
         self.handoff_hops = handoff_hops
         self.measure_every = measure_every
         self.probe = probe
@@ -106,6 +124,109 @@ class SlamFinalAgent(SlamAgent):
             print("phase B ready" + (" (probe: passive)" if self.probe else ""), flush=True)
         except Exception:
             report("setup (phase B disabled, SLAM hints still work)")
+        self._picks, self._choosing = [], False
+        if self.pick:
+            try:
+                self._setup_picker(info)
+            except Exception:
+                report("goal picker (disabled; the vote's goal is kept)")
+                self._picks, self._choosing = [], False
+
+    # -- goal picker: Louie's ranked candidates (route_agent_v1 self._cands), refined and shown beside the goal photos
+    def _setup_picker(self, info) -> None:
+        targets = list(getattr(info, "targets", []) or [])
+        if not targets or any(GP.is_noise(t) for t in targets):
+            return                         # the SDK's pre-flight check sends random static as goal photos
+        ranked: list[int] = []
+        for c in [int(c) for c in (getattr(self, "_cands", None) or [self.goal]) if c is not None and c >= 0]:
+            if not any(abs(c - r) <= GP.SAME_PLACE and self.frames[c].trajectory == self.frames[r].trajectory
+                       for r in ranked):
+                ranked.append(c)           # the vote's list repeats places (16046 x4): one entry per place
+        if not ranked:
+            return
+        self._pick_targets = targets
+        K = intrinsics(info.camera, targets[0].shape)
+        matcher = GoalMatcher(K, targets, Params())
+        picks = []
+        for rank, node in enumerate(ranked[: GP.MAX_CANDIDATES]):
+            best = GP.Candidate(node, f"vote rank {rank + 1}", None, 0, 0.0)
+            drive = self.frames[node].trajectory
+            for j in range(max(0, node - GP.REFINE), min(len(self.frames), node + GP.REFINE + 1)):
+                if self.frames[j].trajectory != drive:
+                    continue
+                est = matcher.estimate(self._image(j))
+                if est is not None and est.inliers > best.inliers:
+                    best = GP.Candidate(j, best.source, int(est.view), int(est.inliers), float(est.parallax))
+            picks.append(best)
+        self._picks = picks
+        key = GP.cache_key(targets, len(self.frames), R.LINKS_VERSION)
+        self._pick_cache = self._cache_dir / f"goal_pick_{key}.json"
+        prev = GP.load_cache(self._pick_cache).get("choice")
+        i = next((k for k, c in enumerate(picks) if prev is not None and abs(c.node - prev) <= GP.REFINE), None)
+        if i is not None:
+            print(f"goal picker: using your choice from last time, candidate {i + 1} (node {picks[i].node})")
+            self._choose(i, save=False)
+        print("goal candidates (tap 1-%d to choose, any time):" % len(picks))
+        for k, c in enumerate(picks):
+            print("   " + c.label(k) + ("   <- current" if k == self._chosen_index() else ""))
+        self._choosing = True
+        self._write_montage(open_it=self.open_picture)
+
+    def _chosen_index(self) -> int:
+        return next((k for k, c in enumerate(self._picks) if self.goal is not None and abs(c.node - self.goal) <= GP.REFINE), -1)
+
+    def _choose(self, i: int, save: bool = True) -> None:
+        """Route to candidate i, the same way route_agent_v1's N key switches goals."""
+        node = int(self._picks[i].node)
+        self.goal = node
+        if node in self._cands:
+            self._cand_i = self._cands.index(node)
+        self._build_table()
+        self._localised_step = None        # re-plan on this tick
+        if self.current is not None:
+            self.path = self._route_from(self.current)
+        self._shown = ""
+        if save and self._pick_cache is not None:
+            GP.save_cache(self._pick_cache, [], node)
+            print(f"goal: candidate {i + 1}, node {node} (remembered for the next attempt)", flush=True)
+
+    def _write_montage(self, open_it: bool = False) -> None:
+        try:
+            LOGS.mkdir(exist_ok=True)
+            path = LOGS / "goal_candidates.png"
+            cv2.imwrite(str(path), GP.montage(self._picks, self._pick_targets, self._image, self._chosen_index()))
+            if open_it and hasattr(os, "startfile"):
+                os.startfile(str(path.resolve()))   # Windows: opens in the default image viewer
+        except Exception:
+            report("goal candidates picture")
+
+    def _key_hook(self, keys) -> None:
+        super()._key_hook(keys)            # Louie's N key
+        if not self._picks:
+            return
+        d = GP.digit_of_any(keys)
+        if d is not None and not self._digit_down:
+            if d > len(self._picks):
+                print(f"no candidate {d} (there are {len(self._picks)})", flush=True)
+            elif d - 1 != self._chosen_index():
+                self._choose(d - 1)
+                self._write_montage()
+            else:
+                print(f"(candidate {d} is already the goal)", flush=True)
+        self._digit_down = d is not None
+        if self._choosing and any(k in keys for k in ("up", "down", "left", "right")):
+            self._choosing = False         # driving started: back to the normal panel
+
+    def panel(self):
+        if not (self._choosing and self._picks):
+            return super().panel()
+        chosen, tiles = self._chosen_index(), []
+        for i, c in enumerate(self._picks):
+            tiles.append((self._image(c.node), f"candidate {i + 1}{' (chosen)' if i == chosen else ''}: node {c.node}",
+                          GOAL if i == chosen else MATCH))
+            if c.view is not None and c.view < len(self._pick_targets):
+                tiles.append((self._pick_targets[c.view], f"goal {GP.VIEW_NAMES[c.view]} view", GOAL))
+        return tiles
 
     # -- key log + stuck-key guard
     def _key_log(self, event: str, detail: str = "") -> None:
@@ -261,6 +382,15 @@ class SlamFinalAgent(SlamAgent):
     # -- HUD: phase B owns the "press space" decision
     def hud(self) -> list[str]:
         lines = []
+        if self._picks:
+            n, k = len(self._picks), self._chosen_index()
+            now = f"candidate {k + 1}" if k >= 0 else f"node {self.goal} (from the N key)"
+            if self._choosing:
+                lines.append(f">>> GOAL CANDIDATES in the bottom strip: tap 1-{n} to choose (now {now}), arrows to "
+                             "start. Real place = same panels in the same order, not just one poster. "
+                             "Picture: logs/goal_candidates.png")
+            else:
+                lines.append(f"goal: {now} of {n} -- tap 1-{n} to switch")
         for line in super().hud():
             if self.final is not None and "press space" in line:  # route hints (lowercase); phase B's says "SPACE"
                 line = line.split("press space")[0] + "LET GO of the keys and wait for READY"
@@ -298,6 +428,8 @@ if __name__ == "__main__":
     parser.add_argument("--probe", action="store_true", help="phase B measures only, never moves")
     parser.add_argument("--auto-checkin", action="store_true", help="phase B checks in by itself")
     parser.add_argument("--single-space", action="store_true", help="disable the double-SPACE guard")
+    parser.add_argument("--no-pick", action="store_true", help="no goal candidate picker (Louie's vote decides)")
+    parser.add_argument("--no-open", action="store_true", help="don't open logs/goal_candidates.png automatically")
     args = parser.parse_args()
 
     challenge = cli.challenge(args)
@@ -308,6 +440,8 @@ if __name__ == "__main__":
         confirm=not args.auto_checkin,
         measure_every=args.every,
         guard_space=not args.single_space,
+        pick=not args.no_pick,
+        open_picture=not args.no_open,
         n_clusters=args.n_clusters,
         subsample=args.subsample,
         top_k_shortcuts=args.top_k,
