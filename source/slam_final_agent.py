@@ -16,6 +16,10 @@ single press does nothing; press it a SECOND time within 3 s to check in anyway.
 
 Louie's files are imported unchanged (slam_agent_v1, route_agent_v1, tracking_agent_v1, baseline_agent_v1), so
 his SETTINGS / environment variables (GUIDE, MINIMAP, ...) still work. Logs: logs/phase_b_slam.csv, logs/results.txt.
+
+Stuck-key guard: after a step where the agent was busy more than FREEZE_S seconds, keys the viewer still thinks are
+held are forgotten (Windows can drop key releases while a window is frozen). Every key down/up is logged to
+logs/keys_slam.csv.
 """
 
 from __future__ import annotations
@@ -33,6 +37,12 @@ from vis_nav_sdk import WAIT, Action, SessionInfo, run
 
 LOGS = Path("logs")
 SECOND_SPACE_S = 3.0  # an unguarded check-in needs a second SPACE press within this many seconds
+# Stuck-key guard: while the agent is busy (e.g. a slow "global" position search), Windows can drop the
+# window's key-release messages, so the viewer keeps a key "held" and the robot drives by itself (run 1 on
+# the large maze: RIGHT for ~250 steps after a 130 s freeze). After a step slower than this, held keys are
+# forgotten; if you really are still holding one, press it again.
+FREEZE_S = 2.0
+KEY_LOG = LOGS / "keys_slam.csv"  # every key down/up the viewer saw, plus freezes and cleared keys
 
 
 def report(where: str) -> None:
@@ -64,6 +74,7 @@ class SlamFinalAgent(SlamAgent):
         self.guard_space = guard_space
         self.final: FinalApproach | None = None
         self._obs = None
+        self._busy_s = 0.0   # how long the previous act() took (stuck-key guard)
         self._b_tick = 0
         self._reset_b()
         self.tag = "slam+B"
@@ -96,10 +107,71 @@ class SlamFinalAgent(SlamAgent):
         except Exception:
             report("setup (phase B disabled, SLAM hints still work)")
 
+    # -- key log + stuck-key guard
+    def _key_log(self, event: str, detail: str = "") -> None:
+        try:
+            new = not KEY_LOG.exists()
+            LOGS.mkdir(exist_ok=True)
+            with KEY_LOG.open("a") as f:
+                if new:
+                    f.write("time,last_step,event,detail\n")
+                step = getattr(self._obs, "step", "")
+                f.write(f"{time.strftime('%H:%M:%S')}.{int(time.time() * 1000) % 1000:03d},{step},{event},{detail}\n")
+        except Exception:
+            pass
+
+    def _watch_keys(self) -> None:
+        """Wrap the viewer's event pump once, so every change in the held keys is logged."""
+        viewer = getattr(self, "viewer", None)
+        if viewer is None or getattr(viewer, "_slam_key_watch", False) or not hasattr(viewer, "_held"):
+            return
+        real_pump = viewer.pump
+
+        def pump(*a, **k):
+            before = set(viewer._held)
+            out = real_pump(*a, **k)
+            after = set(viewer._held)
+            for name in sorted(after - before):
+                self._key_log("down", name)
+            for name in sorted(before - after):
+                self._key_log("up", name)
+            return out
+
+        viewer.pump = pump
+        viewer._slam_key_watch = True
+        self._key_log("start", "run started")
+
+    def _unstick_keys(self, busy_s: float) -> None:
+        viewer = getattr(self, "viewer", None)
+        held = getattr(viewer, "_held", None)
+        if held is None:
+            return
+        try:
+            viewer.pump()          # first take any key events that did arrive during the freeze
+        except Exception:
+            pass
+        self._key_log("freeze", f"{busy_s:.1f}s")
+        if held:
+            names = " ".join(sorted(held))
+            held.clear()
+            self._key_log("cleared", names)
+            print(f"stuck-key guard: the agent was busy {busy_s:.0f}s; forgot held key(s) {names} "
+                  "(press again if you are still holding it)", flush=True)
+
     # -- the tracker calls _decide(keyboard action) and sends whatever we return
     def act(self, obs):
         self._obs = obs
-        return super().act(obs)
+        try:
+            self._watch_keys()
+            if self._busy_s > FREEZE_S:
+                self._unstick_keys(self._busy_s)
+        except Exception:
+            report("stuck-key guard (switched off for this step)")
+        t0 = time.monotonic()
+        try:
+            return super().act(obs)
+        finally:
+            self._busy_s = time.monotonic() - t0
 
     def _decide(self, action):
         action = super()._decide(action)
